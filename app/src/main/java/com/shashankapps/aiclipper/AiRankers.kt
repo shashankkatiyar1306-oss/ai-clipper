@@ -100,7 +100,7 @@ object GeminiRanker {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 30_000
-            readTimeout = 180_000
+            readTimeout = 300_000
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("x-goog-api-key", apiKey.trim())
         }

@@ -56,7 +56,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.viewmodel.compose.viewModel
+import android.Manifest
+import android.app.Application
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 
 private val Bg = Color(0xFF0E0F13)
 private val CardBg = Color(0xFF181A21)
@@ -86,13 +92,15 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun App(vm: ClipperViewModel = viewModel()) {
+fun App() {
     val context = LocalContext.current
-    val view = LocalView.current
-    DisposableEffect(vm.busy) {
-        view.keepScreenOn = vm.busy
-        onDispose { }
+    val vm = remember { ClipperViewModel.get(context.applicationContext as Application) }
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+    val pm = context.getSystemService(PowerManager::class.java)
+    val unrestricted = pm.isIgnoringBatteryOptimizations(context.packageName)
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) vm.pickVideo(uri)
     }
@@ -108,6 +116,24 @@ fun App(vm: ClipperViewModel = viewModel()) {
         ) {
             Text("AI Clipper", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Text("Long video in, ready-to-post vertical clips out. Runs on your phone.", color = Muted, fontSize = 14.sp)
+            if (!unrestricted) {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF2A2215))) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(
+                            "For long videos, let AI Clipper run without battery limits so Samsung doesn't pause it in the background.",
+                            color = Color(0xFFFFD9A8), fontSize = 13.sp,
+                        )
+                        TextButton(onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                        .setData(Uri.parse("package:" + context.packageName))
+                                )
+                            }
+                        }) { Text("Allow background running") }
+                    }
+                }
+            }
 
             // 1. Video
             Section("1. Video") {
@@ -138,12 +164,25 @@ fun App(vm: ClipperViewModel = viewModel()) {
                 Label("Clip length")
                 ChipRow(LengthPreset.entries, vm.length, { it.label }, !vm.busy) { vm.setLengthPreset(it) }
 
-                Label("Number of clips: ${vm.clipCount}")
+                Label("Number of clips: ${vm.clipCount} (up to 50)")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(5, 10, 20, 30, 50).forEach { n ->
+                        FilterChip(
+                            selected = vm.clipCount == n,
+                            onClick = { vm.setCount(n) },
+                            label = { Text("$n") },
+                            enabled = !vm.busy,
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Accent, selectedLabelColor = Color.Black,
+                            ),
+                        )
+                    }
+                }
                 Slider(
                     value = vm.clipCount.toFloat(),
                     onValueChange = { vm.setCount(it.toInt()) },
-                    valueRange = 3f..10f,
-                    steps = 6,
+                    valueRange = 3f..50f,
+                    steps = 46,
                     enabled = !vm.busy,
                 )
 
@@ -196,7 +235,7 @@ fun App(vm: ClipperViewModel = viewModel()) {
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(progress = { vm.stageProgress }, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(6.dp))
-                    Text("${(vm.stageProgress * 100).toInt()}% · keep the app open", color = Muted, fontSize = 13.sp)
+                    Text("${(vm.stageProgress * 100).toInt()}% · you can lock the phone or switch apps, progress shows in notifications", color = Muted, fontSize = 13.sp)
                     TextButton(onClick = { vm.cancel() }) { Text("Stop") }
                 }
             }
@@ -212,7 +251,11 @@ fun App(vm: ClipperViewModel = viewModel()) {
             vm.notice?.let { Text(it, color = Muted, fontSize = 13.sp) }
 
             if (vm.clips.isNotEmpty()) {
-                Text("Your clips", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Your clips (${vm.clips.size})", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { vm.selectAll() }, enabled = !vm.busy) { Text("All") }
+                    TextButton(onClick = { vm.selectNone() }, enabled = !vm.busy) { Text("None") }
+                }
                 vm.clips.forEach { clip -> ClipCard(vm, clip) }
                 Button(
                     onClick = { vm.renderSelected() },

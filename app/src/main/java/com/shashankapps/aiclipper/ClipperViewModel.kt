@@ -9,11 +9,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -23,8 +23,22 @@ sealed class RenderState {
     data class Failed(val message: String) : RenderState()
 }
 
-class ClipperViewModel(app: Application) : AndroidViewModel(app) {
-    private val ctx: Context get() = getApplication()
+/**
+ * App-wide engine. Lives as long as the process (kept alive by ClipperService while working),
+ * so analysis, rendering and downloads continue with the screen off or the app closed.
+ */
+class ClipperViewModel private constructor(private val app: Application) {
+    companion object {
+        @Volatile private var instance: ClipperViewModel? = null
+        fun get(app: Application): ClipperViewModel =
+            instance ?: synchronized(this) { instance ?: ClipperViewModel(app).also { instance = it } }
+    }
+
+    private val ctx: Context get() = app
+    private val viewModelScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** True while anything needs the background service. */
+    val working: Boolean get() = busy || downloads.isNotEmpty()
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     // Video
@@ -93,6 +107,7 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
     fun download(spec: ModelSpec) {
         if (downloadJobs[spec]?.isActive == true) return
         downloads[spec] = 0f
+        ClipperService.start(ctx)
         downloadJobs[spec] = viewModelScope.launch {
             try {
                 Downloader.download(ctx, spec) { p -> downloads[spec] = p }
@@ -143,6 +158,7 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
 
         busy = true; error = null; notice = null
         clips.clear(); selected.clear(); renders.clear()
+        ClipperService.start(ctx)
         job = viewModelScope.launch {
             try {
                 val key = "$uri|${whisperModel.name}|${lang.code}"
@@ -168,7 +184,7 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
                 val result: List<Clip> = when (picker) {
                     PickerMode.BASIC -> ClipPicker.selectTop(ClipPicker.candidates(sentences, length), clipCount)
                     PickerMode.OFFLINE -> {
-                        val shortlist = ClipPicker.selectTop(ClipPicker.candidates(sentences, length), clipCount * 3)
+                        val shortlist = ClipPicker.selectTop(ClipPicker.candidates(sentences, length), minOf(clipCount * 2 + 5, 100))
                         val ranked = OfflineRanker.rerank(
                             ctx, Downloader.fileFor(ctx, ModelSpec.QWEN).absolutePath, shortlist,
                         ) { done, total ->
@@ -190,10 +206,12 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
                 if (result.isEmpty()) throw IllegalStateException("Couldn't find any clips of that length. Try a shorter clip length.")
                 clips.addAll(result)
                 selected.addAll(result.map { it.id })
+                ClipperService.notifyDone(ctx, "Found ${result.size} clips", "Open AI Clipper to review and render them.")
             } catch (e: CancellationException) {
                 notice = "Stopped."
             } catch (e: Throwable) {
                 error = e.message ?: e.toString()
+                ClipperService.notifyDone(ctx, "AI Clipper stopped", error ?: "Something went wrong")
             } finally {
                 busy = false; stage = ""
             }
@@ -201,6 +219,8 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggle(id: Int) { if (id in selected) selected.remove(id) else selected.add(id) }
+    fun selectAll() { selected.clear(); selected.addAll(clips.map { it.id }) }
+    fun selectNone() { selected.clear() }
 
     fun renderSelected() {
         val uri = videoUri ?: return
@@ -209,6 +229,7 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
         val todo = clips.filter { it.id in selected && renders[it.id] !is RenderState.Done }
         if (todo.isEmpty()) return
         busy = true; error = null
+        ClipperService.start(ctx)
         job = viewModelScope.launch {
             try {
                 for ((n, clip) in todo.withIndex()) {
@@ -234,6 +255,8 @@ class ClipperViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 notice = "Saved to Movies › AI Clipper in your gallery."
+                val ok = todo.count { renders[it.id] is RenderState.Done }
+                ClipperService.notifyDone(ctx, "$ok clips ready", "Saved to Movies › AI Clipper.")
             } catch (e: CancellationException) {
                 notice = "Stopped."
             } finally {
